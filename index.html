@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Polymarket 交易记录工具</title>
+    <link rel="stylesheet" href="style.css">
+    <script src="https://unpkg.com/lightweight-charts@4.1.0/dist/lightweight-charts.standalone.production.js"></script>
+</head>
+<body>
+    <div class="container">
+        <header>
+            <h1>📊 Polymarket 交易记录</h1>
+            <p class="subtitle">记录每笔交易 · 分析下单失误 · 追踪价格走势</p>
+        </header>
+
+        <!-- 统计面板 -->
+        <div class="stats-panel">
+            <div class="stat-card">
+                <div class="stat-label">总交易数</div>
+                <div class="stat-value" id="totalTrades">0</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-label">盈利交易</div>
+                <div class="stat-value profit" id="winTrades">0</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-label">亏损交易</div>
+                <div class="stat-value loss" id="lossTrades">0</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-label">总盈亏</div>
+                <div class="stat-value" id="totalPnl">$0.00</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-label">胜率</div>
+                <div class="stat-value" id="winRate">0%</div>
+            </div>
+            <div class="stat-card warning">
+                <div class="stat-label">失误次数</div>
+                <div class="stat-value" id="mistakeCount">0</div>
+            </div>
+        </div>
+
+        <!-- 添加交易按钮 -->
+        <div class="actions">
+            <button class="btn btn-primary" onclick="openAddModal()">+ 添加交易记录</button>
+            <button class="btn btn-secondary" onclick="exportData()">📥 导出数据</button>
+            <button class="btn btn-secondary" onclick="importData()">📤 导入数据</button>
+        </div>
+
+        <!-- 交易记录表格 -->
+        <div class="table-container">
+            <table id="tradesTable">
+                <thead>
+                    <tr>
+                        <th>市场名称</th>
+                        <th>方向</th>
+                        <th>买入价</th>
+                        <th>数量</th>
+                        <th>买入时间</th>
+                        <th>卖出价</th>
+                        <th>卖出时间</th>
+                        <th>盈亏</th>
+                        <th>失误判断</th>
+                        <th>操作</th>
+                    </tr>
+                </thead>
+                <tbody id="tradesBody">
+                </tbody>
+            </table>
+            <div class="empty-state" id="emptyState">
+                <p>暂无交易记录</p>
+                <p class="hint">点击"添加交易记录"开始记录你的第一笔交易</p>
+            </div>
+        </div>
+    </div>
+
+    <!-- 添加/编辑交易 Modal -->
+    <div class="modal" id="tradeModal">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h2 id="modalTitle">添加交易记录</h2>
+                <button class="close-btn" onclick="closeModal()">&times;</button>
+            </div>
+            <form id="tradeForm" onsubmit="saveTrade(event)">
+                <input type="hidden" id="tradeId">
+                
+                <div class="form-group">
+                    <label for="marketName">市场名称</label>
+                    <input type="text" id="marketName" placeholder="例: Will Trump win 2024?" required>
+                </div>
+
+                <div class="form-row">
+                    <div class="form-group">
+                        <label for="direction">方向</label>
+                        <select id="direction" required>
+                            <option value="Yes">Yes (看涨)</option>
+                            <option value="No">No (看跌)</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label for="quantity">数量 (份)</label>
+                        <input type="number" id="quantity" step="0.01" min="0" placeholder="100" required>
+                    </div>
+                </div>
+
+                <div class="form-row">
+                    <div class="form-group">
+                        <label for="buyPrice">买入价格 (0-1)</label>
+                        <input type="number" id="buyPrice" step="0.001" min="0" max="1" placeholder="0.65" required>
+                    </div>
+                    <div class="form-group">
+                        <label for="buyTime">买入时间</label>
+                        <input type="datetime-local" id="buyTime" required>
+                    </div>
+                </div>
+
+                <div class="form-row">
+                    <div class="form-group">
+                        <label for="sellPrice">卖出/结算价格 (0-1)</label>
+                        <input type="number" id="sellPrice" step="0.001" min="0" max="1" placeholder="0.80">
+                    </div>
+                    <div class="form-group">
+                        <label for="sellTime">卖出时间</label>
+                        <input type="datetime-local" id="sellTime">
+                    </div>
+                </div>
+
+                <!-- K线数据输入 -->
+                <div class="form-group">
+                    <label>价格走势记录 (K线数据)</label>
+                    <div class="kline-section">
+                        <div class="kline-input-group">
+                            <label class="sub-label">买入时价格序列 (逗号分隔，如: 0.60,0.62,0.65,0.63,0.65)</label>
+                            <input type="text" id="buyKlineData" placeholder="输入买入前后的价格走势">
+                        </div>
+                        <div class="kline-input-group">
+                            <label class="sub-label">卖出时价格序列 (逗号分隔)</label>
+                            <input type="text" id="sellKlineData" placeholder="输入卖出前后的价格走势">
+                        </div>
+                    </div>
+                </div>
+
+                <div class="form-group">
+                    <label for="notes">备注</label>
+                    <textarea id="notes" placeholder="记录你的交易理由、市场分析等..."></textarea>
+                </div>
+
+                <div class="form-group">
+                    <label>
+                        <input type="checkbox" id="manualMistake"> 手动标记为失误交易
+                    </label>
+                </div>
+
+                <div class="form-actions">
+                    <button type="button" class="btn btn-secondary" onclick="closeModal()">取消</button>
+                    <button type="submit" class="btn btn-primary">保存</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- K线图 Modal -->
+    <div class="modal" id="chartModal">
+        <div class="modal-content modal-wide">
+            <div class="modal-header">
+                <h2 id="chartTitle">K线走势图</h2>
+                <button class="close-btn" onclick="closeChartModal()">&times;</button>
+            </div>
+            <div class="chart-container">
+                <div class="chart-section">
+                    <h3>📈 买入时走势</h3>
+                    <div id="buyChart" class="chart"></div>
+                </div>
+                <div class="chart-section">
+                    <h3>📉 卖出时走势</h3>
+                    <div id="sellChart" class="chart"></div>
+                </div>
+            </div>
+            <div id="mistakeAnalysis" class="mistake-analysis"></div>
+        </div>
+    </div>
+
+    <!-- 导入 Modal -->
+    <input type="file" id="importFile" accept=".json" style="display:none" onchange="handleImport(event)">
+
+    <script src="app.js"></script>
+</body>
+</html>
