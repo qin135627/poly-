@@ -88,11 +88,12 @@
             <div class="filter-bar">
                 <select id="filterStatus" onchange="filterTrades()">
                     <option value="all">全部</option>
+                    <option value="buy">仅买入</option>
+                    <option value="sell">仅卖出</option>
                     <option value="mistake">仅失误</option>
-                    <option value="profit">仅盈利</option>
-                    <option value="loss">仅亏损</option>
                 </select>
                 <button class="btn btn-secondary btn-small" onclick="exportCSV()">📥 导出CSV</button>
+                <button class="btn btn-secondary btn-small" onclick="showRawData()">🐛 查看原始数据</button>
             </div>
             <div class="table-container">
                 <table>

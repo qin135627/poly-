@@ -9,16 +9,14 @@ const API = {
 let allTrades = [];
 let allPositions = [];
 let marketCache = {};
-let currentPage = 0;
-const PAGE_SIZE = 50;
-let currentChartTokenId = null;
+let rawApiResponse = null; // 保存原始响应用于调试
 let currentChart = null;
+let currentChartTokenId = null;
 
 // ==================== 主入口 ====================
 async function fetchUserData() {
     const address = document.getElementById('walletAddress').value.trim();
     
-    // 验证地址格式
     if (!address || !address.match(/^0x[a-fA-F0-9]{40}$/)) {
         showError('请输入有效的以太坊钱包地址 (0x 开头，42个字符)');
         return;
@@ -26,75 +24,73 @@ async function fetchUserData() {
 
     hideError();
     setLoading(true);
-    
-    // 保存地址到 localStorage
     localStorage.setItem('poly_wallet', address);
 
     try {
-        // 并行获取交易和持仓数据
         setLoadingText('正在获取交易记录...');
-        const [trades, positions] = await Promise.all([
-            fetchTrades(address),
-            fetchPositions(address)
-        ]);
+        
+        // 获取交易活动
+        const activityData = await fetchActivity(address);
+        rawApiResponse = activityData;
+        
+        // 获取持仓
+        setLoadingText('正在获取持仓数据...');
+        const positionsData = await fetchPositions(address);
+        
+        allTrades = activityData;
+        allPositions = positionsData;
 
-        allTrades = trades;
-        allPositions = positions;
+        console.log('=== 原始交易数据 (前3条) ===');
+        console.log(JSON.stringify(activityData.slice(0, 3), null, 2));
+        console.log('=== 原始持仓数据 (前3条) ===');
+        console.log(JSON.stringify(positionsData.slice(0, 3), null, 2));
 
-        // 获取相关市场信息
-        setLoadingText('正在获取市场信息...');
-        await enrichWithMarketData(trades, positions);
-
-        // 渲染UI
         setLoading(false);
         renderStats();
         renderPositions();
         renderTrades();
 
-        // 显示各面板
         show('statsPanel');
-        if (positions.length > 0) show('positionsSection');
+        if (positionsData.length > 0) show('positionsSection');
         show('tradesSection');
 
     } catch (err) {
         setLoading(false);
-        showError(`获取数据失败: ${err.message}。请检查钱包地址是否正确，或稍后重试。`);
-        console.error(err);
+        showError(`获取数据失败: ${err.message}`);
+        console.error('Fetch error:', err);
     }
 }
 
 // ==================== API 请求 ====================
-async function fetchTrades(address) {
+async function fetchActivity(address) {
     let allResults = [];
-    let cursor = null;
-    let page = 0;
-    const maxPages = 10; // 最多拉10页，防止无限循环
+    let offset = 0;
+    const limit = 100;
+    const maxPages = 5;
     
-    while (page < maxPages) {
-        let url = `${API.DATA}/activity?user=${address}&limit=100`;
-        if (cursor) url += `&cursor=${cursor}`;
+    for (let page = 0; page < maxPages; page++) {
+        const url = `${API.DATA}/activity?user=${address}&limit=${limit}&offset=${offset}`;
+        console.log('Fetching:', url);
         
         const resp = await fetch(url);
-        if (!resp.ok) throw new Error(`API 返回错误 ${resp.status}`);
+        if (!resp.ok) throw new Error(`Activity API 返回 ${resp.status}`);
         
         const data = await resp.json();
+        console.log(`Page ${page} raw response type:`, typeof data, Array.isArray(data) ? `array[${data.length}]` : '');
         
         if (Array.isArray(data)) {
             allResults = allResults.concat(data);
-            break; // 如果直接返回数组，没有分页
-        } else if (data.data || data.results || data.activities) {
-            const items = data.data || data.results || data.activities;
+            if (data.length < limit) break;
+            offset += limit;
+        } else if (data && typeof data === 'object') {
+            // 可能是分页对象
+            const items = data.data || data.results || data.activities || data.history || [];
             allResults = allResults.concat(items);
-            cursor = data.next_cursor || data.nextCursor;
-            if (!cursor || items.length === 0) break;
+            if (!data.next_cursor && items.length < limit) break;
+            offset += limit;
         } else {
-            // 未知格式，尝试直接使用
-            if (Object.keys(data).length > 0) {
-                allResults.push(data);
-            }
             break;
         }
-        page++;
     }
     
     return allResults;
@@ -102,9 +98,12 @@ async function fetchTrades(address) {
 
 async function fetchPositions(address) {
     try {
-        const resp = await fetch(`${API.DATA}/positions?user=${address}`);
+        const url = `${API.DATA}/positions?user=${address}`;
+        console.log('Fetching positions:', url);
+        const resp = await fetch(url);
         if (!resp.ok) return [];
         const data = await resp.json();
+        console.log('Positions response type:', typeof data, Array.isArray(data) ? `array[${data.length}]` : '');
         return Array.isArray(data) ? data : (data.positions || data.data || []);
     } catch (e) {
         console.warn('获取持仓失败:', e);
@@ -112,23 +111,10 @@ async function fetchPositions(address) {
     }
 }
 
-async function fetchMarketInfo(marketId) {
-    if (marketCache[marketId]) return marketCache[marketId];
-    
-    try {
-        const resp = await fetch(`${API.GAMMA}/markets/${marketId}`);
-        if (!resp.ok) return null;
-        const data = await resp.json();
-        marketCache[marketId] = data;
-        return data;
-    } catch (e) {
-        return null;
-    }
-}
-
 async function fetchPriceHistory(tokenId, interval = '6h', fidelity = 60) {
     try {
-        const resp = await fetch(`${API.CLOB}/prices-history?market=${tokenId}&interval=${interval}&fidelity=${fidelity}`);
+        const url = `${API.CLOB}/prices-history?market=${tokenId}&interval=${interval}&fidelity=${fidelity}`;
+        const resp = await fetch(url);
         if (!resp.ok) return [];
         const data = await resp.json();
         return data.history || data || [];
@@ -138,70 +124,99 @@ async function fetchPriceHistory(tokenId, interval = '6h', fidelity = 60) {
     }
 }
 
-// ==================== 数据处理 ====================
-async function enrichWithMarketData(trades, positions) {
-    // 收集所有需要查询的市场ID
-    const marketIds = new Set();
-    
-    trades.forEach(t => {
-        const mid = t.market || t.marketId || t.market_id || t.conditionId || t.condition_id;
-        if (mid) marketIds.add(mid);
-    });
-    
-    positions.forEach(p => {
-        const mid = p.market || p.marketId || p.market_id || p.conditionId || p.condition_id;
-        if (mid) marketIds.add(mid);
-    });
-
-    // 批量获取市场信息 (最多20个并行)
-    const ids = Array.from(marketIds).slice(0, 20);
-    await Promise.all(ids.map(id => fetchMarketInfo(id)));
-}
-
-function getMarketName(trade) {
-    const mid = trade.market || trade.marketId || trade.market_id || trade.conditionId || trade.condition_id;
-    if (mid && marketCache[mid]) {
-        return marketCache[mid].question || marketCache[mid].title || mid;
+// ==================== 通用字段提取 ====================
+// 由于不确定API返回的确切字段名，用多个备选字段名来提取
+function getField(obj, ...keys) {
+    for (const key of keys) {
+        if (obj[key] !== undefined && obj[key] !== null && obj[key] !== '') {
+            return obj[key];
+        }
     }
-    return trade.title || trade.question || trade.market_slug || trade.marketSlug || mid || '未知市场';
+    return null;
 }
 
-function getTokenId(trade) {
-    return trade.asset || trade.assetId || trade.asset_id || trade.tokenId || trade.token_id || null;
+function getTradeTitle(trade) {
+    return getField(trade, 'title', 'question', 'market_slug', 'marketSlug', 'slug', 'market', 'eventTitle', 'event_title', 'name') || '未知市场';
+}
+
+function getTradeTime(trade) {
+    return getField(trade, 'timestamp', 'createdAt', 'created_at', 'time', 'date', 'executedAt', 'executed_at', 'matchedAt', 'matched_at', 'tradeTimestamp');
+}
+
+function getTradeSide(trade) {
+    const side = getField(trade, 'side', 'type', 'action', 'tradeType', 'trade_type');
+    if (!side) return 'unknown';
+    const s = side.toString().toUpperCase();
+    if (s === 'BUY' || s === 'B' || s === 'BOUGHT' || s === '0') return 'BUY';
+    if (s === 'SELL' || s === 'S' || s === 'SOLD' || s === '1') return 'SELL';
+    return s;
+}
+
+function getTradePrice(trade) {
+    const val = getField(trade, 'price', 'avgPrice', 'avg_price', 'tradePrice', 'trade_price', 'fillPrice', 'fill_price');
+    return val !== null ? parseFloat(val) : 0;
+}
+
+function getTradeSize(trade) {
+    const val = getField(trade, 'size', 'amount', 'quantity', 'shares', 'fillSize', 'fill_size');
+    return val !== null ? parseFloat(val) : 0;
+}
+
+function getTradeUsdcAmount(trade) {
+    const val = getField(trade, 'usdcSize', 'usdc_size', 'usdcAmount', 'usdc_amount', 'cashAmount', 'cost', 'value');
+    if (val !== null) return parseFloat(val);
+    // 如果没有直接的USDC金额，用 price * size 计算
+    const price = getTradePrice(trade);
+    const size = getTradeSize(trade);
+    return price * size;
+}
+
+function getTradeOutcome(trade) {
+    return getField(trade, 'outcome', 'direction', 'outcomeLabel', 'outcome_label') || '-';
+}
+
+function getTradeTokenId(trade) {
+    return getField(trade, 'asset', 'assetId', 'asset_id', 'tokenId', 'token_id', 'clobTokenId', 'clob_token_id');
+}
+
+function getTradeConditionId(trade) {
+    return getField(trade, 'conditionId', 'condition_id', 'marketId', 'market_id', 'market');
 }
 
 // ==================== 失误判断 ====================
 function analyzeTrade(trade) {
     const reasons = [];
-    
-    const price = parseFloat(trade.price || trade.avgPrice || trade.avg_price || 0);
-    const side = (trade.side || trade.type || trade.action || '').toLowerCase();
-    const size = parseFloat(trade.size || trade.amount || trade.quantity || 0);
-    
-    // 规则1: 买入价格极端 (>0.90 买Yes 或 <0.10 买No)
-    if (side === 'buy' || side === 'b') {
-        if (price > 0.90) {
-            reasons.push('买入价格 > 0.90，风险收益比极差');
-        }
-        if (price < 0.05) {
-            reasons.push('买入价格 < 0.05，市场可能即将结算为No');
-        }
-    }
+    const price = getTradePrice(trade);
+    const side = getTradeSide(trade);
+    const usdcAmount = getTradeUsdcAmount(trade);
+    const outcome = getTradeOutcome(trade);
 
-    // 规则2: 卖出价格极低 (可能恐慌卖出)
-    if (side === 'sell' || side === 's') {
-        if (price < 0.10) {
-            reasons.push('在极低价卖出，可能是恐慌清仓');
+    if (side === 'BUY') {
+        // 规则1: 买入Yes价格 > 0.90
+        if (outcome.toLowerCase() === 'yes' && price > 0.90) {
+            reasons.push('买入Yes价格 > 0.90，赔率极低');
+        }
+        // 规则2: 买入No价格 > 0.90（等于Yes < 0.10)
+        if (outcome.toLowerCase() === 'no' && price > 0.90) {
+            reasons.push('买入No价格 > 0.90，赔率极低');
+        }
+        // 规则3: 买入价格在极端低价 (可能是垃圾市场)
+        if (price < 0.03 && price > 0) {
+            reasons.push('买入价 < 0.03，可能是赌博式下注');
         }
     }
 
-    // 规则3: 大额交易 (> $500)
-    const amount = price * size;
-    if (amount > 500) {
-        reasons.push(`大额交易 ($${amount.toFixed(0)})，注意仓位管理`);
+    if (side === 'SELL') {
+        // 规则4: 极低价卖出 (可能恐慌)
+        if (price < 0.08 && price > 0) {
+            reasons.push('在极低价卖出，可能是恐慌割肉');
+        }
     }
 
-    // 规则4: 检测同一市场短时间内反复交易 (之后在渲染时检查)
+    // 规则5: 大额交易 (> $300)
+    if (usdcAmount > 300) {
+        reasons.push(`大额交易 ($${usdcAmount.toFixed(0)})，注意仓位管理`);
+    }
 
     return {
         isMistake: reasons.length > 0,
@@ -210,12 +225,12 @@ function analyzeTrade(trade) {
     };
 }
 
-// 检测频繁交易 (同一市场1小时内多次操作)
+// 检测频繁交易
 function detectFrequentTrading(trades) {
     const grouped = {};
     trades.forEach((t, idx) => {
-        const mid = t.market || t.marketId || t.market_id || 'unknown';
-        const time = new Date(t.timestamp || t.createdAt || t.created_at || t.time || 0).getTime();
+        const mid = getTradeConditionId(t) || getTradeTitle(t);
+        const time = new Date(getTradeTime(t) || 0).getTime();
         if (!grouped[mid]) grouped[mid] = [];
         grouped[mid].push({ time, idx });
     });
@@ -224,7 +239,8 @@ function detectFrequentTrading(trades) {
     Object.values(grouped).forEach(group => {
         group.sort((a, b) => a.time - b.time);
         for (let i = 1; i < group.length; i++) {
-            if (group[i].time - group[i-1].time < 3600000) { // 1小时内
+            const diff = group[i].time - group[i-1].time;
+            if (diff > 0 && diff < 1800000) { // 30分钟内同一市场多次操作
                 frequentIndices.add(group[i].idx);
                 frequentIndices.add(group[i-1].idx);
             }
@@ -234,36 +250,49 @@ function detectFrequentTrading(trades) {
     return frequentIndices;
 }
 
-// ==================== 渲染 ====================
+// ==================== 统计渲染 ====================
 function renderStats() {
-    let winCount = 0, lossCount = 0, totalPnl = 0, mistakeCount = 0;
-    
-    allTrades.forEach(trade => {
-        const pnl = parseFloat(trade.pnl || trade.profit || trade.realizedPnl || 0);
-        if (pnl > 0) winCount++;
-        else if (pnl < 0) lossCount++;
-        totalPnl += pnl;
+    let buyTotal = 0, sellTotal = 0;
+    let buyCount = 0, sellCount = 0;
+    let mistakeCount = 0;
 
-        const analysis = analyzeTrade(trade);
-        if (analysis.isMistake) mistakeCount++;
+    allTrades.forEach(trade => {
+        const side = getTradeSide(trade);
+        const amount = getTradeUsdcAmount(trade);
+        
+        if (side === 'BUY') {
+            buyTotal += amount;
+            buyCount++;
+        } else if (side === 'SELL') {
+            sellTotal += amount;
+            sellCount++;
+        }
+
+        if (analyzeTrade(trade).isMistake) mistakeCount++;
     });
 
-    const total = allTrades.length;
-    const closed = winCount + lossCount;
-    const winRate = closed > 0 ? ((winCount / closed) * 100).toFixed(1) : 0;
+    // 粗略计算盈亏 (卖出总额 - 买入总额不准确，但至少给个大概)
+    const estimatedPnl = sellTotal - buyTotal;
+    const totalCount = allTrades.length;
+    const winRate = sellCount > 0 ? ((sellCount / totalCount) * 100).toFixed(1) : '0';
 
-    document.getElementById('totalTrades').textContent = total;
-    document.getElementById('winTrades').textContent = winCount;
-    document.getElementById('lossTrades').textContent = lossCount;
+    document.getElementById('totalTrades').textContent = totalCount;
+    document.getElementById('winTrades').textContent = sellCount;
+    document.getElementById('lossTrades').textContent = buyCount;
     
     const pnlEl = document.getElementById('totalPnl');
-    pnlEl.textContent = `$${totalPnl.toFixed(2)}`;
-    pnlEl.className = `stat-value ${totalPnl >= 0 ? 'profit' : 'loss'}`;
+    pnlEl.textContent = `$${estimatedPnl.toFixed(2)}`;
+    pnlEl.className = `stat-value ${estimatedPnl >= 0 ? 'profit' : 'loss'}`;
     
     document.getElementById('winRate').textContent = `${winRate}%`;
     document.getElementById('mistakeCount').textContent = mistakeCount;
+
+    // 更改标签使其更准确
+    document.querySelector('#winTrades').closest('.stat-card').querySelector('.stat-label').textContent = '卖出次数';
+    document.querySelector('#lossTrades').closest('.stat-card').querySelector('.stat-label').textContent = '买入次数';
 }
 
+// ==================== 持仓渲染 ====================
 function renderPositions() {
     const tbody = document.getElementById('positionsBody');
     
@@ -273,90 +302,90 @@ function renderPositions() {
     }
 
     tbody.innerHTML = allPositions.map(pos => {
-        const market = getMarketName(pos);
-        const size = parseFloat(pos.size || pos.amount || pos.quantity || pos.netPosition || 0);
-        const avgPrice = parseFloat(pos.avgPrice || pos.avg_price || pos.cost || 0);
-        const currentPrice = parseFloat(pos.currentPrice || pos.current_price || pos.price || 0);
-        const direction = pos.outcome || pos.side || pos.direction || 'Yes';
-        const unrealizedPnl = (currentPrice - avgPrice) * size;
+        const title = getField(pos, 'title', 'question', 'market_slug', 'marketSlug', 'slug', 'market', 'eventTitle', 'name') || '未知';
+        const size = parseFloat(getField(pos, 'size', 'amount', 'quantity', 'netPosition', 'shares') || 0);
+        const avgPrice = parseFloat(getField(pos, 'avgPrice', 'avg_price', 'averagePrice', 'average_price', 'initialPrice', 'buyAvgPrice') || 0);
+        const curPrice = parseFloat(getField(pos, 'curPrice', 'currentPrice', 'current_price', 'price', 'lastPrice', 'last_price') || 0);
+        const outcome = getField(pos, 'outcome', 'direction', 'side') || 'Yes';
+        const tokenId = getField(pos, 'asset', 'assetId', 'asset_id', 'tokenId', 'token_id');
+        
+        const unrealizedPnl = curPrice > 0 ? (curPrice - avgPrice) * size : 0;
         const pnlClass = unrealizedPnl >= 0 ? 'pnl-positive' : 'pnl-negative';
-        const tokenId = getTokenId(pos);
 
         return `<tr>
-            <td class="market-name" title="${market}">${truncate(market, 35)}</td>
-            <td><span class="direction-${direction.toLowerCase()}">${direction}</span></td>
+            <td class="market-name" title="${title}">${truncate(title, 35)}</td>
+            <td><span class="direction-${outcome.toLowerCase()}">${outcome}</span></td>
             <td>${size.toFixed(1)}</td>
-            <td>${avgPrice.toFixed(3)}</td>
-            <td>${currentPrice > 0 ? currentPrice.toFixed(3) : '-'}</td>
+            <td>${avgPrice > 0 ? avgPrice.toFixed(3) : '-'}</td>
+            <td>${curPrice > 0 ? curPrice.toFixed(3) : '-'}</td>
             <td class="${pnlClass}">${unrealizedPnl !== 0 ? '$' + unrealizedPnl.toFixed(2) : '-'}</td>
-            <td>${tokenId ? `<button class="btn btn-secondary btn-small" onclick="showChart('${tokenId}', '${truncate(market, 30)}')">📊</button>` : '-'}</td>
+            <td>${tokenId ? `<button class="btn btn-secondary btn-small" onclick="showChart('${tokenId}', '${escapeHtml(truncate(title, 30))}')">📊</button>` : '-'}</td>
         </tr>`;
     }).join('');
 }
 
+// ==================== 交易列表渲染 ====================
 function renderTrades() {
     const tbody = document.getElementById('tradesBody');
     const filter = document.getElementById('filterStatus').value;
     const frequentIndices = detectFrequentTrading(allTrades);
     
-    let filtered = allTrades;
+    let filtered = [...allTrades];
     
     if (filter === 'mistake') {
-        filtered = allTrades.filter((t, i) => {
-            const a = analyzeTrade(t);
-            return a.isMistake || frequentIndices.has(i);
-        });
-    } else if (filter === 'profit') {
-        filtered = allTrades.filter(t => parseFloat(t.pnl || t.profit || 0) > 0);
-    } else if (filter === 'loss') {
-        filtered = allTrades.filter(t => parseFloat(t.pnl || t.profit || 0) < 0);
+        filtered = allTrades.filter((t, i) => analyzeTrade(t).isMistake || frequentIndices.has(i));
+    } else if (filter === 'buy') {
+        filtered = allTrades.filter(t => getTradeSide(t) === 'BUY');
+    } else if (filter === 'sell') {
+        filtered = allTrades.filter(t => getTradeSide(t) === 'SELL');
     }
 
-    // 按时间排序(最新在前)
+    // 按时间排序
     filtered.sort((a, b) => {
-        const timeA = new Date(a.timestamp || a.createdAt || a.created_at || a.time || 0).getTime();
-        const timeB = new Date(b.timestamp || b.createdAt || b.created_at || b.time || 0).getTime();
+        const timeA = new Date(getTradeTime(a) || 0).getTime();
+        const timeB = new Date(getTradeTime(b) || 0).getTime();
         return timeB - timeA;
     });
 
     tbody.innerHTML = filtered.map((trade, idx) => {
-        const market = getMarketName(trade);
-        const time = formatTime(trade.timestamp || trade.createdAt || trade.created_at || trade.time);
-        const side = (trade.side || trade.type || trade.action || 'buy').toLowerCase();
-        const outcome = trade.outcome || trade.direction || '-';
-        const price = parseFloat(trade.price || trade.avgPrice || trade.avg_price || 0);
-        const size = parseFloat(trade.size || trade.amount || trade.quantity || 0);
-        const amount = (price * size).toFixed(2);
-        const tokenId = getTokenId(trade);
+        const title = getTradeTitle(trade);
+        const time = formatTime(getTradeTime(trade));
+        const side = getTradeSide(trade);
+        const outcome = getTradeOutcome(trade);
+        const price = getTradePrice(trade);
+        const size = getTradeSize(trade);
+        const usdcAmount = getTradeUsdcAmount(trade);
+        const tokenId = getTradeTokenId(trade);
         
-        const isBuy = side.includes('buy') || side === 'b';
+        const isBuy = side === 'BUY';
         const typeClass = isBuy ? 'trade-type-buy' : 'trade-type-sell';
         const typeLabel = isBuy ? '买入' : '卖出';
         
         const analysis = analyzeTrade(trade);
-        const isFrequent = frequentIndices.has(allTrades.indexOf(trade));
+        const origIdx = allTrades.indexOf(trade);
+        const isFrequent = frequentIndices.has(origIdx);
         
         let mistakeHtml;
         if (analysis.isMistake || isFrequent) {
             const allReasons = [...analysis.reasons];
-            if (isFrequent) allReasons.push('频繁交易');
-            mistakeHtml = `<span class="mistake-tag mistake-yes" title="${allReasons.join('\n')}">⚠️ ${allReasons[0]}</span>`;
+            if (isFrequent) allReasons.push('频繁交易(30分钟内重复)');
+            mistakeHtml = `<span class="mistake-tag mistake-yes" title="${allReasons.join('\n')}">⚠️ ${truncate(allReasons[0], 15)}</span>`;
         } else {
             mistakeHtml = `<span class="mistake-tag mistake-no">✓ 正常</span>`;
         }
 
         const chartBtn = tokenId 
-            ? `<button class="btn btn-secondary btn-small" onclick="showChart('${tokenId}', '${truncate(market, 30).replace(/'/g, "\\'")}')">📊</button>`
+            ? `<button class="btn btn-secondary btn-small" onclick="showChart('${tokenId}', '${escapeHtml(truncate(title, 25))}')">📊</button>`
             : '-';
 
         return `<tr>
             <td>${time}</td>
-            <td class="market-name" title="${market}">${truncate(market, 30)}</td>
+            <td class="market-name" title="${escapeHtml(title)}">${truncate(title, 30)}</td>
             <td><span class="direction-${(outcome || 'yes').toLowerCase()}">${outcome}</span></td>
             <td><span class="${typeClass}">${typeLabel}</span></td>
-            <td>${price.toFixed(3)}</td>
-            <td>${size.toFixed(1)}</td>
-            <td>$${amount}</td>
+            <td>${price > 0 ? price.toFixed(3) : '-'}</td>
+            <td>${size > 0 ? size.toFixed(1) : '-'}</td>
+            <td>$${usdcAmount.toFixed(2)}</td>
             <td>${mistakeHtml}</td>
             <td>${chartBtn}</td>
         </tr>`;
@@ -376,7 +405,6 @@ async function showChart(tokenId, marketName) {
     currentChartTokenId = tokenId;
     document.getElementById('chartTitle').textContent = `📈 ${marketName}`;
     document.getElementById('chartModal').classList.add('active');
-    
     await loadChart(tokenId, '6h');
 }
 
@@ -384,7 +412,6 @@ async function loadChart(tokenId, interval) {
     const container = document.getElementById('priceChart');
     container.innerHTML = '<p style="text-align:center;padding:60px;color:var(--text-secondary)">加载中...</p>';
     
-    // 设置 fidelity 基于 interval
     const fidelityMap = { '1h': 1, '6h': 5, '1d': 15, '1w': 60 };
     const fidelity = fidelityMap[interval] || 5;
     
@@ -405,25 +432,15 @@ async function loadChart(tokenId, interval) {
     currentChart = LightweightCharts.createChart(container, {
         width: container.clientWidth,
         height: 330,
-        layout: {
-            background: { color: '#21262d' },
-            textColor: '#8b949e',
-        },
-        grid: {
-            vertLines: { color: '#30363d' },
-            horzLines: { color: '#30363d' },
-        },
+        layout: { background: { color: '#21262d' }, textColor: '#8b949e' },
+        grid: { vertLines: { color: '#30363d' }, horzLines: { color: '#30363d' } },
         crosshair: { mode: LightweightCharts.CrosshairMode.Normal },
         rightPriceScale: { borderColor: '#30363d' },
         timeScale: { borderColor: '#30363d', timeVisible: true },
     });
 
-    const lineSeries = currentChart.addLineSeries({
-        color: '#58a6ff',
-        lineWidth: 2,
-    });
+    const lineSeries = currentChart.addLineSeries({ color: '#58a6ff', lineWidth: 2 });
 
-    // 解析价格历史数据
     const chartData = history.map(point => {
         const time = Math.floor(new Date(point.t || point.time || point.timestamp).getTime() / 1000);
         const value = parseFloat(point.p || point.price || point.value || 0);
@@ -433,50 +450,72 @@ async function loadChart(tokenId, interval) {
     if (chartData.length > 0) {
         lineSeries.setData(chartData);
         currentChart.timeScale().fitContent();
+    } else {
+        container.innerHTML = '<p style="text-align:center;padding:60px;color:var(--text-secondary)">数据格式无法解析</p>';
+        return;
     }
 
-    // 响应式
     new ResizeObserver(entries => {
-        if (currentChart) {
-            currentChart.applyOptions({ width: entries[0].contentRect.width });
-        }
+        if (currentChart) currentChart.applyOptions({ width: entries[0].contentRect.width });
     }).observe(container);
 
     // 更新按钮状态
     document.querySelectorAll('.chart-controls .btn').forEach(btn => btn.classList.remove('active'));
-    document.querySelector(`.chart-controls .btn[onclick*="${interval}"]`)?.classList.add('active');
+    const activeBtn = document.querySelector(`.chart-controls .btn[onclick*="${interval}"]`);
+    if (activeBtn) activeBtn.classList.add('active');
 }
 
 async function changeInterval(interval) {
-    if (currentChartTokenId) {
-        await loadChart(currentChartTokenId, interval);
-    }
+    if (currentChartTokenId) await loadChart(currentChartTokenId, interval);
 }
 
 function closeChartModal() {
     document.getElementById('chartModal').classList.remove('active');
-    if (currentChart) {
-        currentChart.remove();
-        currentChart = null;
+    if (currentChart) { currentChart.remove(); currentChart = null; }
+}
+
+// ==================== 调试功能 ====================
+function showRawData() {
+    if (!rawApiResponse || rawApiResponse.length === 0) {
+        alert('还没有数据，请先输入钱包地址并获取记录');
+        return;
     }
+    
+    const sample = rawApiResponse.slice(0, 3);
+    const text = JSON.stringify(sample, null, 2);
+    
+    // 创建一个调试弹窗
+    const div = document.createElement('div');
+    div.style.cssText = 'position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,0.9);z-index:9999;padding:20px;overflow:auto;';
+    div.innerHTML = `
+        <div style="max-width:800px;margin:0 auto;">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:15px;">
+                <h3 style="color:#e6edf3;">API 原始返回数据 (前3条)</h3>
+                <button onclick="this.parentElement.parentElement.parentElement.remove()" style="background:#f85149;border:none;color:white;padding:8px 16px;border-radius:6px;cursor:pointer;">关闭</button>
+            </div>
+            <pre style="background:#161b22;border:1px solid #30363d;border-radius:8px;padding:15px;color:#58a6ff;font-size:12px;overflow-x:auto;white-space:pre-wrap;">${escapeHtml(text)}</pre>
+            <p style="color:#8b949e;margin-top:10px;font-size:0.85em;">💡 请将此数据截图发给我，我可以帮你修正字段解析。也可以按F12打开浏览器控制台查看完整日志。</p>
+        </div>
+    `;
+    document.body.appendChild(div);
 }
 
 // ==================== 导出 ====================
 function exportCSV() {
     if (allTrades.length === 0) return;
 
-    const headers = ['时间', '市场', '方向', '类型', '价格', '数量', '金额', '失误'];
+    const headers = ['时间', '市场', '方向', '类型', '价格', '数量', '金额(USDC)', '失误'];
     const rows = allTrades.map(trade => {
-        const market = getMarketName(trade);
-        const time = formatTime(trade.timestamp || trade.createdAt || trade.created_at || trade.time);
-        const side = (trade.side || trade.type || trade.action || '').toLowerCase();
-        const outcome = trade.outcome || trade.direction || '-';
-        const price = parseFloat(trade.price || trade.avgPrice || 0);
-        const size = parseFloat(trade.size || trade.amount || trade.quantity || 0);
-        const amount = (price * size).toFixed(2);
+        const title = getTradeTitle(trade);
+        const time = formatTime(getTradeTime(trade));
+        const side = getTradeSide(trade);
+        const outcome = getTradeOutcome(trade);
+        const price = getTradePrice(trade);
+        const size = getTradeSize(trade);
+        const amount = getTradeUsdcAmount(trade);
         const analysis = analyzeTrade(trade);
         
-        return [time, `"${market}"`, outcome, side, price, size, amount, analysis.isMistake ? '是' : '否'];
+        return [time, `"${title}"`, outcome, side === 'BUY' ? '买入' : '卖出', price.toFixed(3), size.toFixed(1), amount.toFixed(2), analysis.isMistake ? '是' : '否'];
     });
 
     const csv = [headers.join(','), ...rows.map(r => r.join(','))].join('\n');
@@ -496,7 +535,12 @@ function formatTime(dateStr) {
     if (!dateStr) return '-';
     const d = new Date(dateStr);
     if (isNaN(d.getTime())) return '-';
-    return `${d.getMonth()+1}/${d.getDate()} ${d.getHours().toString().padStart(2,'0')}:${d.getMinutes().toString().padStart(2,'0')}`;
+    const year = d.getFullYear();
+    const month = (d.getMonth()+1).toString().padStart(2,'0');
+    const day = d.getDate().toString().padStart(2,'0');
+    const hour = d.getHours().toString().padStart(2,'0');
+    const min = d.getMinutes().toString().padStart(2,'0');
+    return `${month}/${day} ${hour}:${min}`;
 }
 
 function truncate(str, maxLen) {
@@ -504,13 +548,13 @@ function truncate(str, maxLen) {
     return str.length > maxLen ? str.substring(0, maxLen) + '...' : str;
 }
 
-function show(id) {
-    document.getElementById(id).classList.remove('hidden');
+function escapeHtml(str) {
+    if (!str) return '';
+    return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
-function hide(id) {
-    document.getElementById(id).classList.add('hidden');
-}
+function show(id) { document.getElementById(id).classList.remove('hidden'); }
+function hide(id) { document.getElementById(id).classList.add('hidden'); }
 
 function setLoading(loading) {
     if (loading) {
@@ -545,13 +589,11 @@ function hideError() {
 
 // ==================== 初始化 ====================
 document.addEventListener('DOMContentLoaded', function() {
-    // 恢复上次的钱包地址
     const saved = localStorage.getItem('poly_wallet');
     if (saved) {
         document.getElementById('walletAddress').value = saved;
     }
 
-    // Enter 键触发查询
     document.getElementById('walletAddress').addEventListener('keypress', function(e) {
         if (e.key === 'Enter') fetchUserData();
     });
